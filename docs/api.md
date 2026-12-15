@@ -60,6 +60,8 @@
 
 ::: py2pd.api.lookup_object_io
 
+::: py2pd.api.lookup_signal_ports
+
 ### Exceptions and warnings
 
 ::: py2pd.api.PdConnectionError
@@ -83,6 +85,13 @@
 ## AST API (`py2pd.ast`)
 
 ::: py2pd.ast
+    options:
+      show_root_heading: false
+      members_order: source
+
+## Command line (`py2pd.cli`)
+
+::: py2pd.cli
     options:
       show_root_heading: false
       members_order: source

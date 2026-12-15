@@ -6,7 +6,7 @@ py2pd is a fork and extensive rewrite of Dylan Burati's [puredata-compiler](http
 
 ## Features
 
-- **Builder API** -- imperative patch construction with `add()`, `link()`, and automatic layout
+- **Builder API** -- imperative patch construction with `add()`, `link()`, and automatic layout; editing with `remove()`, `unlink()`, `replace()` and `find()`
 
 - **AST API** -- round-trip parsing of `.pd` files via frozen dataclasses, preserving statements it does not model (data structures, scalars, array data) verbatim
 
@@ -18,7 +18,9 @@ py2pd is a fork and extensive rewrite of Dylan Burati's [puredata-compiler](http
 
 - **Abstractions** -- reference external `.pd` files with auto-inferred I/O
 
-- **Connection validation** -- index checking against a registry of common Pd objects, including those whose inlet and outlet counts depend on their creation arguments
+- **Connection validation** -- index and signal/control port checking against a registry of common Pd objects, including those whose ports depend on their creation arguments, extensible with discovered externals
+
+- **Command line** -- `py2pd validate`, `optimize`, `svg` and `rename`
 
 - **Patch optimization** -- deduplicate connections, collapse pass-throughs, remove unused nodes
 
@@ -111,7 +113,36 @@ lookup_object_io('route a b c')     # (1, 4)
 lookup_object_io('some-external')   # (None, None) -- unknown, not validated
 ```
 
+`link()` also rejects a signal outlet wired to an inlet that takes only control messages, such as `osc~` into `print` or into `osc~`'s phase inlet. PureData loads such a patch silently and drops the cord when DSP starts. Port types come from `lookup_signal_ports()`; objects outside the registry are not checked.
+
+```python
+from py2pd import lookup_signal_ports
+
+lookup_signal_ports('*~')       # ({0, 1}, {0}) -- both inlets take a signal
+lookup_signal_ports('*~ 0.5')   # ({0}, {0})    -- an argument makes the right inlet control
+```
+
 Pass `validate_links=False` to `Patcher()` to downgrade the check to a `PdConnectionWarning`. Reading an existing patch does this automatically, since the registry cannot know the arity of every object a patch may contain.
+
+### Editing
+
+Remove, rewire, swap and find nodes. `#X connect` indices are computed when the patch is written, so an edit never leaves a cord pointing at the wrong object.
+
+```python
+from py2pd import parse_file, to_builder
+
+p = to_builder(parse_file('input.pd'))
+
+osc = p.find('osc~')[0]                 # by class name, or pass a predicate
+saw = p.replace(osc, 'phasor~ 440')     # same place, same cords, ports re-checked
+p.unlink(saw, p.find('dac~')[0], inlet=1)
+for node in p.find('print'):
+    p.remove(node)                      # and every cord to or from it
+
+p.save('output.pd')
+```
+
+`replace()` raises `PdConnectionError`, and changes nothing, if a kept cord does not fit the new object's ports.
 
 ### Subpatches
 
@@ -360,6 +391,27 @@ declared = extract_declare_paths(ast)
 ```
 
 `discover_externals()` returns a dict mapping external names to `(num_inlets, num_outlets)` tuples. For `.pd` abstractions the counts are inferred from the file; binary externals get `(None, None)`.
+
+Pass it as `registry` so connections to those objects are validated too. Built-in classes take precedence:
+
+```python
+registry = discover_externals(['./abstractions'])
+p = Patcher('main.pd', registry=registry)
+synth = p.add('my-synth 440')          # counts from my-synth.pd
+ast_patch = to_builder(parse_file('input.pd'), registry)
+```
+
+## Command Line
+
+```bash
+py2pd validate patch.pd other.pd            # exit 1 if any connection is invalid
+py2pd validate --path ./abs patch.pd        # also check against abstractions in ./abs
+py2pd optimize patch.pd -o out.pd --recursive --collapse t,f
+py2pd svg patch.pd -o patch.svg
+py2pd rename patch.pd old-name new-name -o out.pd
+```
+
+Output goes to stdout without `-o`. `validate` and `optimize` accept `--path DIR` (repeatable) and `--discover` (the platform's default search paths). `python -m py2pd` works the same way.
 
 ## Integrations
 

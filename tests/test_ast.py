@@ -1672,8 +1672,11 @@ class TestPdDeclare:
         patch = to_builder(ast)
         # The declare is carried alongside the two objects.
         assert len(patch.nodes) == 3
+        assert (patch.connections[0].source, patch.connections[0].sink) == (
+            patch.nodes[1],
+            patch.nodes[2],
+        )
         # It is not an object, so it consumes no connect index.
-        assert (patch.connections[0].source, patch.connections[0].sink) == (0, 1)
         assert serialize(from_builder(patch)).strip() == content.strip()
 
     def test_declare_multiple_paths(self):

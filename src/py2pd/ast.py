@@ -1833,20 +1833,24 @@ def from_builder(patch: "api.Patcher") -> PdPatch:
             )
 
     # Add connections
-    for conn in patch.connections:
-        elements.append(PdConnect(conn.source, conn.outlet_index, conn.sink, conn.inlet_index))
+    for source, outlet, sink, inlet in patch._connect_tuples():
+        elements.append(PdConnect(source, outlet, sink, inlet))
     elements.extend(trailing)
 
     return PdPatch(canvas, elements, [PdRaw(line) for line in patch.preamble])
 
 
-def to_builder(ast: PdPatch) -> "api.Patcher":
+def to_builder(ast: PdPatch, registry: Optional["api.ObjectRegistry"] = None) -> "api.Patcher":
     """Convert an AST PdPatch to a builder Patcher.
 
     Parameters
     ----------
     ast : PdPatch
         An AST patch
+    registry : mapping, optional
+        Extra ``name -> (num_inlets, num_outlets)`` entries for objects the
+        built-in registry does not know, such as ``discover_externals()``.
+        Passed to every subpatch.
 
     Returns
     -------
@@ -1865,6 +1869,7 @@ def to_builder(ast: PdPatch) -> "api.Patcher":
     # representable here, so out-of-range indices warn rather than raise.
     patch = api.Patcher(
         validate_links=False,
+        registry=registry,
         canvas_x=ast.canvas.x,
         canvas_y=ast.canvas.y,
         canvas_width=ast.canvas.width,
@@ -1961,7 +1966,7 @@ def to_builder(ast: PdPatch) -> "api.Patcher":
             # The folded coords stays in the recursion as a carried node: the
             # writers below regenerate one only when the inner patch has none,
             # which keeps a parsed coords at the line PureData wrote it on.
-            inner_patch = to_builder(PdPatch(elem.canvas, elem.elements))
+            inner_patch = to_builder(PdPatch(elem.canvas, elem.elements), registry)
             if elem.restore is not None and elem.restore.is_graph:
                 gop_kwargs["is_graph"] = True
             node = patch.add_subpatch(

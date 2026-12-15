@@ -71,10 +71,11 @@ Patcher
  +-- layout: LayoutManager
  +-- filename: Optional[str]
  +-- validate_links: bool
+ +-- registry: Optional[Mapping[str, (in, out)]]
  +-- canvas_x / canvas_y / canvas_width / canvas_height / font_size
 ```
 
-`Connection` is a `(source_index, outlet, sink_index, inlet)` tuple. `LayoutManager` tracks cursor position for automatic node placement. The canvas fields populate the `#N canvas` line.
+`Connection` is a frozen `(source, outlet, sink, inlet)` record whose endpoints are `Node` references. `LayoutManager` tracks cursor position for automatic node placement. The canvas fields populate the `#N canvas` line.
 
 ## Data flow
 
@@ -88,9 +89,13 @@ Patcher -> add() / add_*() -> Node instances
                               str(Patcher) -> .pd text
 ```
 
-Every `add_*()` method funnels through `Patcher._register()`, which appends the node and updates layout state. That single choke point is what lets a subclass inspect or reject nodes from any constructor -- `HeavyPatcher` uses it to enforce the hvcc object subset.
+Every `add_*()` method and `replace()` call `Patcher._admit()` before a node enters the patch. That single hook is what lets a subclass reject nodes from any constructor -- `HeavyPatcher` uses it to enforce the hvcc object subset.
 
-`link()` resolves each endpoint's index through an `id()` cache (so construction is linear rather than quadratic), validates the inlet and outlet indices, and appends a `Connection`. `str(Patcher)` serializes the `#N canvas` header, each node's `__str__()`, and each connection's `__str__()`.
+`link()` checks both endpoints are in the patch through an `id()` cache (so construction is linear rather than quadratic), validates the ports, and appends a `Connection`. `str(Patcher)` serializes the `#N canvas` header and each node's `__str__()`, then numbers the connections.
+
+### Connection indices
+
+`#X connect` indices are computed when the patch is written, from the nodes that `occupies_connect_index`. They are never stored. Stored indices went stale on every removal, and the graph passes read them as list positions, which differ once a `#X declare` is present. `remove()`, `unlink()` and `replace()` therefore only edit lists. A connection whose endpoint has left `Patcher.nodes` makes writing raise `NodeNotFoundError` instead of emitting a wrong index.
 
 ### Connection validation
 
@@ -100,7 +105,9 @@ Inlet and outlet counts come from `lookup_object_io(text)`, which resolves the o
 
 - `PD_OBJECT_IO_RULES` -- callables for classes whose arity depends on creation arguments: `dac~`, `adc~`, `trigger`, `pack`, `unpack`, `route`, `select`, `list`.
 
-Anything absent from both is unknown, and validation is skipped for it -- which is the case for every external and abstraction.
+`Patcher(registry=...)` adds entries for classes absent from both, such as the `discover_externals()` result. Built-in classes take precedence, as in PureData. Anything absent from all three is unknown, and validation is skipped for it.
+
+Port types come from `lookup_signal_ports(text)`: which inlets accept a signal and which outlets emit one. A signal outlet wired to a control-only inlet loads silently; PureData drops the cord when DSP starts. `link()` treats it like an out-of-range index. Subpatch port types are read from the inner `inlet~`/`outlet~` objects. GUIs, messages and atoms are control-only. Externals and abstractions are unknown and unchecked.
 
 An out-of-range index raises `PdConnectionError` while `validate_links` is True (the default for authoring) and warns with `PdConnectionWarning` when it is False. Reading an existing patch uses False, because the registry cannot know the arity of every object a real patch may contain, and a patch PureData accepts must remain representable. A negative index always raises, since PureData rejects it outright.
 
@@ -127,7 +134,7 @@ The AST holds text in PureData's escaped form, so `to_builder()` passes `escaped
 
 Elements the builder does not model -- `PdRaw` statements, `#X declare`, an `#X coords` no subpatch folded -- become `Raw`, `Declare` and `Coords` nodes that write themselves back unchanged. The round trip is lossless: `serialize(from_builder(to_builder(parse(x))))` equals `serialize(parse(x))` for every patch in the corpus.
 
-Two things make that hold. Statements PureData does not count as objects report `occupies_connect_index = False`, so they sit in the node list without shifting a `#X connect` index; `Patcher._connect_index_of()` numbers connections by that count rather than by list position. And a carried statement records whether it was read from below the `#X connect` block, because PureData writes canvas properties there and moving one above them changes the file.
+Two things make that hold. Statements PureData does not count as objects report `occupies_connect_index = False`, so they sit in the node list without shifting a `#X connect` index (see [Connection indices](#connection-indices)). And a carried statement records whether it was read from below the `#X connect` block, because PureData writes canvas properties there and moving one above them changes the file.
 
 `UnsupportedElementWarning` is left for a connection whose endpoint has no builder node at all, which no corpus patch produces.
 
@@ -190,7 +197,7 @@ The trade-off is no IDE autocomplete on parameter access. Constructor arguments 
 
 PureData objects have I/O counts that depend on creation arguments. `[trigger b f s]` has one inlet and three outlets; `[trigger b]` has one of each. `[dac~ 1 2 3 4]` has four inlets where a bare `[dac~]` has two. A `name -> (in, out)` table cannot express that, so argument-dependent classes are resolved by rule instead, and `lookup_object_io()` hides the distinction.
 
-The counts were measured against PureData 0.55 by generating probe patches and reading back which connections it rejected, rather than transcribed from memory.
+The counts were measured against PureData 0.55 by generating probe patches and reading back which connections it rejected, rather than transcribed from memory. Port types were measured the same way against 0.57 with DSP on; `tests/test_signal_ports.py` re-checks every entry when a `pd` binary is present.
 
 ### Why lazy `_ensure_libpd()`?
 
@@ -253,4 +260,4 @@ Subclass `LayoutManager` and override `compute_position()` (where a node goes) a
 
 ### Extending the object registry
 
-Add fixed arities to `PD_OBJECT_REGISTRY` in `api.py` as `"name": (num_inlets, num_outlets)`, or a callable to `PD_OBJECT_IO_RULES` for a class whose arity depends on its arguments. Use `None` for a count that cannot be determined; validation is then skipped for that end. Both tables are consulted through `lookup_object_io()`, which `link()` and `validate_connections()` use.
+Add fixed arities to `PD_OBJECT_REGISTRY` in `api.py` as `"name": (num_inlets, num_outlets)`, or a callable to `PD_OBJECT_IO_RULES` for a class whose arity depends on its arguments. Use `None` for a count that cannot be determined; validation is then skipped for that end. Both tables are consulted through `lookup_object_io()`, which `link()` and `validate_connections()` use. Add any signal ports to `_SIGNAL_PORTS`; a registry class without an entry is treated as control-only.

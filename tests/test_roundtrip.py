@@ -18,6 +18,7 @@ from py2pd import Patcher, parse, parse_file, to_builder
 from py2pd.api import Raw, Subpatch
 from py2pd.ast import (
     PdArray,
+    PdConnect,
     PdCoords,
     PdFloatAtom,
     PdMsg,
@@ -233,9 +234,9 @@ class TestUnmodelledStatements:
         # Four statements, four nodes: nothing was dropped on the way in.
         assert len(patch.nodes) == 4
         conn = patch.connections[0]
+        assert (conn.source, conn.sink) == (patch.nodes[0], patch.nodes[3])
         # The scalar took index 1, so dac~ is 2. "#X f" took none, so it is
-        # still 2 and not 3.
-        assert (conn.source, conn.sink) == (0, 2)
+        # still 2 and not 3: the written file says so.
         assert serialize(from_builder(patch)).strip() == content.strip()
 
     def test_to_builder_carries_what_it_cannot_model(self):
@@ -307,12 +308,21 @@ class TestBuilderRoundTripIsLossless:
         """#X declare, #A and #X f sit in the node list without taking an index."""
         patch = to_builder(parse(self.CONTENT))
         # osc~ is node 1 and dac~ node 9, but PureData numbers them 0 and 6.
-        assert [(c.source, c.sink) for c in patch.connections] == [(0, 6), (3, 6)]
+        assert (patch.connections[0].source, patch.connections[0].sink) == (
+            patch.nodes[1],
+            patch.nodes[9],
+        )
+        written = [
+            (e.source_id, e.sink_id)
+            for e in from_builder(patch).elements
+            if isinstance(e, PdConnect)
+        ]
+        assert written == [(0, 6), (3, 6)]
 
     def test_a_scalar_can_still_be_connected(self):
         """The scalar is index 3; a connection to it must survive the trip."""
         patch = to_builder(parse(self.CONTENT))
-        assert patch.connections[1].source == 3
+        assert patch.connections[1].source is patch.nodes[4]
         assert isinstance(patch.nodes[4], Raw)
         assert patch.nodes[4].occupies_connect_index
 

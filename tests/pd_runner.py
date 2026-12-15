@@ -39,13 +39,15 @@ PD_BIN = _find_pd()
 SKIP_REASON = "no PureData binary found; set PD_BIN to run these"
 
 
-def run_in_pd(path: str) -> str:
+def run_in_pd(path: str, dsp: bool = False) -> str:
     """Open *path* in PureData and return whatever it wrote to the console.
 
     PureData fires ``loadbang`` before processing the quit message, so a patch
-    driven by one has already run by the time this returns.
+    driven by one has already run by the time this returns. Set *dsp* to build
+    the signal graph, which is where a signal-to-control cord is reported.
     """
     assert PD_BIN is not None
+    dsp_args = ["-send", "pd dsp 1"] if dsp else []
     proc = subprocess.run(
         [
             PD_BIN,
@@ -54,6 +56,7 @@ def run_in_pd(path: str) -> str:
             "-stderr",
             "-open",
             os.path.basename(path),
+            *dsp_args,
             "-send",
             "pd quit",
         ],

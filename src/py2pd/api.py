@@ -1,7 +1,20 @@
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 import re
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    FrozenSet,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    Union,
+)
 import warnings
 
 # The builder writes the same number format as the AST serializer, so it uses
@@ -114,6 +127,31 @@ def _order_subpatch_io(src: "Patcher") -> None:
             node.parameters["x_pos"] = base + i * SUBPATCH_IO_SPACING
 
 
+def _signal_ports(io_objects: Sequence[Tuple[int, bool]]) -> FrozenSet[int]:
+    """The ports, as the parent numbers them, of the inlet or outlet objects that
+    are ``~`` objects.
+
+    *io_objects* holds ``(x, is_signal)`` per ``inlet``/``outlet`` object in file
+    order. PureData numbers ports by x and breaks a tie in reverse file order.
+    """
+    order = sorted(range(len(io_objects)), key=lambda i: (io_objects[i][0], -i))
+    return frozenset(port for port, i in enumerate(order) if io_objects[i][1])
+
+
+def _subpatch_signal_ports(src: "Patcher") -> Tuple[FrozenSet[int], FrozenSet[int]]:
+    """The parent-side inlets and outlets of *src* that carry a signal."""
+    inlets, outlets = (
+        _signal_ports(
+            [
+                (n.parameters["x_pos"], n.parameters["text"].split()[0] == names[1])
+                for n in _subpatch_io_nodes(src, names)
+            ]
+        )
+        for _, names in _IO_KINDS
+    )
+    return inlets, outlets
+
+
 def _warn_on_ambiguous_subpatch_io(src: "Patcher", name: str) -> None:
     """Warn when a subpatch's inlet or outlet order will not match creation order.
 
@@ -215,12 +253,18 @@ class Node:
     num_outlets : int or None
         Number of outlets this node has. None means unknown/unlimited.
         Used for connection validation.
+    signal_inlets : frozenset of int or None
+        Inlets that accept a signal. None means unknown.
+    signal_outlets : frozenset of int or None
+        Outlets that emit a signal. None means unknown.
     """
 
     parameters: Dict[str, Any]
     hidden: bool = False
     num_inlets: Optional[int] = None
     num_outlets: Optional[int] = None
+    signal_inlets: Optional[FrozenSet[int]] = None
+    signal_outlets: Optional[FrozenSet[int]] = None
     # A carried statement that followed the #X connect lines in the file it was
     # read from, and so must be written back after them.
     after_connections: bool = False
@@ -808,10 +852,6 @@ class Abstraction(Obj):
 def _infer_abstraction_io(path: str) -> Tuple[int, int]:
     """Infer inlet/outlet counts from an abstraction's .pd file.
 
-    Parses the file as a PdPatch and counts top-level inlet/inlet~ and
-    outlet/outlet~ objects.  Only top-level elements are considered --
-    inlets inside subpatches belong to those subpatches.
-
     Parameters
     ----------
     path : str
@@ -822,20 +862,32 @@ def _infer_abstraction_io(path: str) -> Tuple[int, int]:
     tuple of (int, int)
         (num_inlets, num_outlets)
     """
+    num_inlets, num_outlets, _, _ = _infer_abstraction_ports(path)
+    return (num_inlets, num_outlets)
+
+
+def _infer_abstraction_ports(path: str) -> Tuple[int, int, FrozenSet[int], FrozenSet[int]]:
+    """Infer port counts and signal ports from an abstraction's .pd file.
+
+    Only top-level ``inlet``/``outlet`` objects count; those inside subpatches
+    belong to the subpatches.
+
+    Returns
+    -------
+    tuple
+        ``(num_inlets, num_outlets, signal_inlets, signal_outlets)``
+    """
     from .ast import PdObj, parse
 
     with open(path, encoding="utf-8", errors="replace") as f:
-        content = f.read()
-    patch = parse(content)
-    num_inlets = 0
-    num_outlets = 0
-    for elem in patch.elements:
-        if isinstance(elem, PdObj):
-            if elem.class_name in {"inlet", "inlet~"}:
-                num_inlets += 1
-            elif elem.class_name in {"outlet", "outlet~"}:
-                num_outlets += 1
-    return (num_inlets, num_outlets)
+        patch = parse(f.read())
+    objs = [e for e in patch.elements if isinstance(e, PdObj)]
+    result: List[Tuple[int, FrozenSet[int]]] = []
+    for _, names in _IO_KINDS:
+        io = [(e.position.x, e.class_name == names[1]) for e in objs if e.class_name in names]
+        result.append((len(io), _signal_ports(io)))
+    (num_inlets, signal_inlets), (num_outlets, signal_outlets) = result
+    return (num_inlets, num_outlets, signal_inlets, signal_outlets)
 
 
 class Array(Node):
@@ -1702,6 +1754,15 @@ class VU(Node):
         return (self.parameters["width"], self.parameters["height"])
 
 
+# Message boxes, atoms and IEM GUIs neither accept nor emit a signal.
+_CONTROL_ONLY: Tuple[type[Node], ...] = (
+    Msg, Float, Comment, Array, Bang, Toggle, Symbol, NumberBox,
+    VSlider, HSlider, VRadio, HRadio, Canvas, VU,
+)  # fmt: skip
+for _cls in _CONTROL_ONLY:
+    _cls.signal_inlets = _cls.signal_outlets = frozenset()
+
+
 # Pd object registry: maps class names to (num_inlets, num_outlets).
 # None means unknown -- connection validation is skipped for that end.
 #
@@ -1890,21 +1951,29 @@ PD_OBJECT_IO_RULES: Dict[str, IoRule] = {
 }
 
 
-def lookup_object_io(text: str) -> Tuple[Optional[int], Optional[int]]:
+ObjectRegistry = Mapping[str, Tuple[Optional[int], Optional[int]]]
+
+
+def lookup_object_io(
+    text: str, registry: Optional[ObjectRegistry] = None
+) -> Tuple[Optional[int], Optional[int]]:
     """Resolve the inlet/outlet counts for an object from its full text.
 
     Parameters
     ----------
     text : str
         Object text including creation arguments, e.g. ``'dac~ 1 2 3 4'``.
+    registry : mapping, optional
+        Extra ``name -> (num_inlets, num_outlets)`` entries, such as the result
+        of ``discover_externals()``. Consulted after the built-in classes,
+        which PureData also resolves first.
 
     Returns
     -------
     tuple of (int or None, int or None)
         ``(num_inlets, num_outlets)``. ``None`` for either element means the
         count is unknown and connection validation should be skipped for that
-        end -- which is the case for every object not in the registry, including
-        all externals and abstractions.
+        end -- which is the case for every object found in neither registry.
     """
     parts = text.split()
     if not parts:
@@ -1913,13 +1982,107 @@ def lookup_object_io(text: str) -> Tuple[Optional[int], Optional[int]]:
     rule = PD_OBJECT_IO_RULES.get(class_name)
     if rule is not None:
         return rule(tuple(parts[1:]))
-    return PD_OBJECT_REGISTRY.get(class_name, (None, None))
+    if class_name in PD_OBJECT_REGISTRY:
+        return PD_OBJECT_REGISTRY[class_name]
+    if registry is not None:
+        return registry.get(class_name, (None, None))
+    return (None, None)
+
+
+# Ports that carry a signal, as (signal inlets, signal outlets). Measured
+# against Pd 0.57 by connecting [sig~] to each inlet and each outlet to
+# [print] with DSP on, and reading back "audio signal outlet connected to
+# nonsignal inlet". Every other class in PD_OBJECT_REGISTRY and
+# PD_OBJECT_IO_RULES has control ports only.
+_SIGNAL_PORTS: Dict[str, Tuple[FrozenSet[int], FrozenSet[int]]] = {
+    name: (frozenset(ins), frozenset(outs))
+    for name, ins, outs in [
+        ("osc~", [0], [0]),
+        ("phasor~", [0], [0]),
+        ("noise~", [], [0]),
+        ("tabosc4~", [0], [0]),
+        ("+~", [0, 1], [0]),
+        ("-~", [0, 1], [0]),
+        ("*~", [0, 1], [0]),
+        ("/~", [0, 1], [0]),
+        ("clip~", [0], [0]),
+        ("wrap~", [0], [0]),
+        ("abs~", [0], [0]),
+        ("sqrt~", [0], [0]),
+        ("lop~", [0, 1], [0]),
+        ("hip~", [0], [0]),
+        ("bp~", [0], [0]),
+        ("vcf~", [0, 1], [0, 1]),
+        ("line~", [], [0]),
+        ("vline~", [], [0]),
+        ("env~", [0], []),
+        ("threshold~", [0], []),
+        ("delwrite~", [0], []),
+        ("delread~", [], [0]),
+        ("delread4~", [0], [0]),
+        ("vd~", [0], [0]),
+        ("tabread~", [0], [0]),
+        ("tabread4~", [0, 1], [0]),
+        ("tabwrite~", [0], []),
+        ("tabsend~", [0], []),
+        ("tabreceive~", [], [0]),
+        ("throw~", [0], []),
+        ("catch~", [], [0]),
+        ("send~", [0], []),
+        ("s~", [0], []),
+        ("receive~", [], [0]),
+        ("r~", [], [0]),
+        ("inlet~", [], [0]),
+        ("outlet~", [0], []),
+    ]
+}
+
+# Given a creation argument, these take a float in the right inlet, not a signal.
+_SIGNAL_BINOPS = frozenset({"+~", "-~", "*~", "/~"})
+
+
+def lookup_signal_ports(
+    text: str,
+) -> Tuple[Optional[FrozenSet[int]], Optional[FrozenSet[int]]]:
+    """Resolve which inlets accept a signal and which outlets emit one.
+
+    Parameters
+    ----------
+    text : str
+        Object text including creation arguments, e.g. ``'*~ 0.5'``.
+
+    Returns
+    -------
+    tuple of (frozenset or None, frozenset or None)
+        ``(signal_inlets, signal_outlets)``, or ``(None, None)`` for an object
+        outside the built-in registry.
+    """
+    parts = text.split()
+    if not parts:
+        return (None, None)
+    class_name, args = parts[0], parts[1:]
+    if class_name == "dac~":
+        return (frozenset(range(len(args) or 2)), frozenset())
+    if class_name == "adc~":
+        return (frozenset(), frozenset(range(len(args) or 2)))
+    ports = _SIGNAL_PORTS.get(class_name)
+    if ports is not None:
+        if class_name in _SIGNAL_BINOPS and args:
+            return (frozenset({0}), ports[1])
+        return ports
+    if class_name in PD_OBJECT_REGISTRY or class_name in PD_OBJECT_IO_RULES:
+        return (frozenset(), frozenset())
+    return (None, None)
 
 
 # Types that are never removed by optimize() -- they either have side effects
 # (send/receive, loadbang), carry user-visible information (Comment, Msg, GUI),
-# or encapsulate sub-graphs that may use wireless connections internally.
+# encapsulate sub-graphs that may use wireless connections internally, or are
+# statements py2pd carries without modelling (Raw, Declare, Coords).
 _PROTECTED_TYPES = (
+    Raw,
+    Declare,
+    Coords,
     Comment,
     Subpatch,
     Abstraction,
@@ -1973,11 +2136,11 @@ _STRUCTURAL_OBJECTS = frozenset(
 
 
 def _resolve_bypasses(
-    bypass: Dict[int, Tuple["Connection", "Connection"]],
+    bypass: Dict[Node, Tuple["Connection", "Connection"]],
 ) -> List["Connection"]:
     """Turn per-node bypass pairs into direct predecessor-to-successor connections.
 
-    *bypass* maps the index of each node being collapsed to its single incoming
+    *bypass* maps each node being collapsed to its single incoming
     and single outgoing connection. A chain of adjacent collapsed nodes
     (``a -> p1 -> p2 -> b``) must yield one connection ``a -> b``, so each end is
     walked through any further collapsed nodes until it reaches a surviving one.
@@ -1985,7 +2148,7 @@ def _resolve_bypasses(
     Parameters
     ----------
     bypass : dict
-        Node index -> (incoming connection, outgoing connection).
+        Node -> (incoming connection, outgoing connection).
 
     Returns
     -------
@@ -1994,7 +2157,7 @@ def _resolve_bypasses(
         collapsed nodes yield nothing, since no surviving endpoint exists.
     """
     results: List[Connection] = []
-    for idx, (inc, out) in bypass.items():
+    for node, (inc, out) in bypass.items():
         # Only start from the head of a chain: if this node's predecessor is
         # itself being collapsed, the head will emit the connection instead.
         if inc.source in bypass:
@@ -2002,7 +2165,7 @@ def _resolve_bypasses(
 
         # Walk forward through collapsed nodes to the first survivor.
         sink, inlet_index = out.sink, out.inlet_index
-        seen: Set[int] = {idx}
+        seen: Set[Node] = {node}
         while sink in bypass and sink not in seen:
             seen.add(sink)
             next_out = bypass[sink][1]
@@ -2012,6 +2175,24 @@ def _resolve_bypasses(
 
         results.append(Connection(inc.source, inc.outlet_index, sink, inlet_index))
     return results
+
+
+def _signal_mismatch(source: Node, outlet: int, sink: Node, inlet: int) -> Optional[str]:
+    """Describe a signal outlet wired to a control-only inlet, or return None.
+
+    PureData loads such a patch silently, then drops the connection when DSP
+    starts ("audio signal outlet connected to nonsignal inlet (ignored)").
+    """
+    if source.signal_outlets is None or sink.signal_inlets is None:
+        return None
+    if sink.num_inlets is not None and inlet >= sink.num_inlets:
+        return None  # out of range, reported as such
+    if outlet in source.signal_outlets and inlet not in sink.signal_inlets:
+        return (
+            f"Outlet {outlet} of {source!r} is a signal, but inlet {inlet} of {sink!r} "
+            f"is control only; PureData ignores this connection"
+        )
+    return None
 
 
 def _has_active_send_receive(node: Node) -> bool:
@@ -2024,41 +2205,35 @@ def _has_active_send_receive(node: Node) -> bool:
     return False
 
 
+@dataclass(frozen=True, slots=True)
 class Connection:
     """A connection (patch cord) between two nodes.
 
-    Connections are stored as index-based references into the parent
-    patch's node list. They map directly to ``#X connect`` lines in
-    the PureData file format.
+    Endpoints are node references. Their ``#X connect`` indices are computed
+    when the patch is written, so removing or replacing a node cannot leave a
+    cord pointing at the wrong object.
 
     Parameters
     ----------
-    source : int
-        Index of the source node in the patch's node list
+    source : Node
+        The node the cord leaves from
     outlet_index : int
         Outlet index on the source node (0-based)
-    sink : int
-        Index of the sink node in the patch's node list
+    sink : Node
+        The node the cord arrives at
     inlet_index : int
         Inlet index on the sink node (0-based)
     """
 
-    source: int
+    source: Node
     outlet_index: int
-    sink: int
+    sink: Node
     inlet_index: int
 
-    def __init__(self, source: int, outlet_index: int, sink: int, inlet_index: int) -> None:
-        self.source = source
-        self.outlet_index = outlet_index
-        self.sink = sink
-        self.inlet_index = inlet_index
-
-    def __str__(self) -> str:
-        return f"#X connect {self.source} {self.outlet_index} {self.sink} {self.inlet_index};\n"
-
     def __repr__(self) -> str:
-        return f"Connection({self.source}, {self.outlet_index}, {self.sink}, {self.inlet_index})"
+        return (
+            f"Connection({self.source!r}, {self.outlet_index}, {self.sink!r}, {self.inlet_index})"
+        )
 
 
 OutletList = Union[Node.Outlet, Sequence[Node.Outlet]]
@@ -2353,6 +2528,7 @@ class Patcher:
     connections: List[Connection]
     layout: LayoutManager
     validate_links: bool
+    registry: Optional[ObjectRegistry]
 
     def __init__(
         self,
@@ -2360,6 +2536,7 @@ class Patcher:
         layout: Optional[LayoutManager] = None,
         *,
         validate_links: bool = True,
+        registry: Optional[ObjectRegistry] = None,
         canvas_x: int = CANVAS_X,
         canvas_y: int = CANVAS_Y,
         canvas_width: int = CANVAS_WIDTH,
@@ -2382,6 +2559,10 @@ class Patcher:
             object registry cannot know the arity of externals, abstractions,
             or objects it has no entry for, and a patch that PureData accepts
             must still be representable.
+        registry : mapping, optional
+            Extra ``name -> (num_inlets, num_outlets)`` entries consulted by
+            ``add()`` for objects the built-in registry does not know, such as
+            the result of ``discover_externals()``.
         canvas_x, canvas_y : int, optional
             Window position written on the ``#N canvas`` line.
         canvas_width, canvas_height : int, optional
@@ -2394,6 +2575,7 @@ class Patcher:
         self.connections = []
         self.layout = layout if layout is not None else LayoutManager()
         self.validate_links = validate_links
+        self.registry = registry
         self.canvas_x = canvas_x
         self.canvas_y = canvas_y
         self.canvas_width = canvas_width
@@ -2403,11 +2585,6 @@ class Patcher:
         # Statements above the #N canvas line (#N struct and friends), carried
         # verbatim so a parsed patch writes back what it read.
         self.preamble: List[str] = []
-        # Set once a node that takes no #X connect index is added. While it is
-        # False the connect index is the list position, which is the common case.
-        self._has_unindexed = False
-        self._connect_prefix: List[int] = []
-        self._connect_prefix_len = -1
         # Nodes whose x the caller set. Subpatch I/O ordering may reposition
         # the others; it must never move one the caller placed.
         self._explicit_x: Set[int] = set()
@@ -2446,10 +2623,15 @@ class Patcher:
             Layout callback returned by ``_resolve_position()``. Omitted for
             hidden nodes that take no part in layout.
         """
+        self._admit(node)
         self._node_positions[id(node)] = len(self.nodes)
         self.nodes.append(node)
         if pos_update is not None:
             pos_update(node)
+
+    def _admit(self, node: Node) -> None:
+        """Raise if *node* may not enter this patch. Called for every node added
+        or swapped in; ``HeavyPatcher`` overrides it to enforce the hvcc subset."""
 
     def _resolve_position(
         self, x_pos: int, y_pos: int, new_row: float, new_col: float
@@ -2527,29 +2709,68 @@ class Patcher:
         >>> p.link(osc, dac)
         """
         x_pos, y_pos, pos_update = self._resolve_position(x_pos, y_pos, new_row, new_col)
-
-        if source_path is not None:
-            # Abstraction: infer I/O from the .pd file when not given
-            if num_inlets is None or num_outlets is None:
-                inferred_in, inferred_out = _infer_abstraction_io(source_path)
-                if num_inlets is None:
-                    num_inlets = inferred_in
-                if num_outlets is None:
-                    num_outlets = inferred_out
-            node: Obj = Abstraction(
-                x_pos, y_pos, text, num_inlets, num_outlets, source_path, escaped=escaped
-            )
-        else:
-            node = Obj(x_pos, y_pos, text, num_inlets, num_outlets, escaped=escaped)
-            # Auto-fill inlet/outlet counts from registry if not explicitly given
-            if num_inlets is None or num_outlets is None:
-                reg_in, reg_out = lookup_object_io(text)
-                if num_inlets is None:
-                    node.num_inlets = reg_in
-                if num_outlets is None:
-                    node.num_outlets = reg_out
-
+        node = self._make_obj(text, x_pos, y_pos, source_path, num_inlets, num_outlets, escaped)
         self._register(node, pos_update)
+        return node
+
+    def _make_obj(
+        self,
+        text: str,
+        x_pos: int,
+        y_pos: int,
+        source_path: Optional[str] = None,
+        num_inlets: Optional[int] = None,
+        num_outlets: Optional[int] = None,
+        escaped: bool = False,
+    ) -> Obj:
+        """Build an ``Obj`` or ``Abstraction`` with its port counts and types filled in."""
+        if source_path is not None:
+            return self._make_abstraction(
+                text, x_pos, y_pos, source_path, num_inlets, num_outlets, escaped
+            )
+        node = Obj(x_pos, y_pos, text, num_inlets, num_outlets, escaped=escaped)
+        # Auto-fill inlet/outlet counts from registry if not explicitly given
+        if num_inlets is None or num_outlets is None:
+            reg_in, reg_out = lookup_object_io(text, self.registry)
+            if num_inlets is None:
+                node.num_inlets = reg_in
+            if num_outlets is None:
+                node.num_outlets = reg_out
+        node.signal_inlets, node.signal_outlets = lookup_signal_ports(text)
+        return node
+
+    def _make_abstraction(
+        self,
+        text: str,
+        x_pos: int,
+        y_pos: int,
+        source_path: Optional[str],
+        num_inlets: Optional[int],
+        num_outlets: Optional[int],
+        escaped: bool = False,
+    ) -> "Abstraction":
+        """Build an ``Abstraction``, reading missing counts from *source_path* or
+        the registry. Port types come from the file, and only when no count was
+        given, since given counts may not describe it."""
+        signal: Tuple[Optional[FrozenSet[int]], Optional[FrozenSet[int]]] = (None, None)
+        if num_inlets is None or num_outlets is None:
+            inferred_in: Optional[int] = None
+            inferred_out: Optional[int] = None
+            if source_path is not None:
+                inferred_in, inferred_out, *ports = _infer_abstraction_ports(source_path)
+                if num_inlets is None and num_outlets is None:
+                    signal = (ports[0], ports[1])
+            elif self.registry is not None:
+                name = (text.split() or [""])[0]
+                inferred_in, inferred_out = self.registry.get(name, (None, None))
+            if num_inlets is None:
+                num_inlets = inferred_in
+            if num_outlets is None:
+                num_outlets = inferred_out
+        node = Abstraction(
+            x_pos, y_pos, text, num_inlets, num_outlets, source_path, escaped=escaped
+        )
+        node.signal_inlets, node.signal_outlets = signal
         return node
 
     def add_msg(
@@ -2767,6 +2988,8 @@ class Patcher:
             src.layout.row_height = self.layout.row_height
             src.layout.column_width = self.layout.column_width
 
+        # Port types can only be read from the inner patch when the counts are too.
+        infer_signal = num_inlets is None and num_outlets is None
         # Auto-infer inlet/outlet counts from inner patch objects
         if num_inlets is None:
             num_inlets = sum(
@@ -2785,6 +3008,7 @@ class Patcher:
 
         _order_subpatch_io(src)
         _warn_on_ambiguous_subpatch_io(src, name)
+        signal_ports = _subpatch_signal_ports(src) if infer_signal else (None, None)
 
         x_pos, y_pos, pos_update = self._resolve_position(x_pos, y_pos, new_row, new_col)
         node = Subpatch(
@@ -2810,6 +3034,7 @@ class Patcher:
             open_on_load=open_on_load,
             restore_kind=restore_kind,
         )
+        node.signal_inlets, node.signal_outlets = signal_ports
         self._register(node, pos_update)
         return node
 
@@ -2838,10 +3063,9 @@ class Patcher:
             the file contents.
 
         num_inlets : int, optional
-            Number of inlets. If None and source_path is given, inferred from
-            the file. Otherwise left unknown, so connection validation is
-            skipped for this node -- py2pd cannot see inside an abstraction it
-            has not been shown.
+            Number of inlets. If None, inferred from *source_path* when given,
+            else looked up in the patch's ``registry``. Otherwise left unknown,
+            so connection validation is skipped for this node.
 
         num_outlets : int, optional
             Number of outlets. Same rules as *num_inlets*.
@@ -2851,22 +3075,8 @@ class Patcher:
         Abstraction
             The created abstraction reference
         """
-        if source_path is not None and (num_inlets is None or num_outlets is None):
-            inferred_in, inferred_out = _infer_abstraction_io(source_path)
-            if num_inlets is None:
-                num_inlets = inferred_in
-            if num_outlets is None:
-                num_outlets = inferred_out
-
         x_pos, y_pos, pos_update = self._resolve_position(x_pos, y_pos, new_row, new_col)
-        node = Abstraction(
-            x_pos,
-            y_pos,
-            text,
-            num_inlets=num_inlets,
-            num_outlets=num_outlets,
-            source_path=source_path,
-        )
+        node = self._make_abstraction(text, x_pos, y_pos, source_path, num_inlets, num_outlets)
         self._register(node, pos_update)
         return node
 
@@ -3565,10 +3775,10 @@ class Patcher:
         NodeNotFoundError
             If source or sink is not in this patch
         PdConnectionError
-            If an index is negative, or exceeds the node's known I/O count
-            while ``validate_links`` is True. PureData rejects a negative index
-            outright ("connection failed"), so it is always an error regardless
-            of ``validate_links``.
+            If an index is negative, or an endpoint is a statement rather than
+            an object; both regardless of ``validate_links``. While
+            ``validate_links`` is True, also if an index exceeds the node's
+            known I/O count, or a signal outlet feeds a control-only inlet.
 
         Example
         -------
@@ -3582,14 +3792,120 @@ class Patcher:
         if isinstance(source, Node.Outlet):
             outlet = source.index
             source = source.owner
+        self._index_of(source, "Source")
+        self._index_of(sink, "Sink")
+        self._check_link(source, outlet, sink, inlet)
+        self.connections.append(Connection(source, outlet, sink, inlet))
 
-        source_index = self._connect_index_of(source, "Source")
-        sink_index = self._connect_index_of(sink, "Sink")
+    def unlink(
+        self,
+        source: Union[Node, "Node.Outlet"],
+        sink: Node,
+        outlet: int = 0,
+        inlet: int = 0,
+    ) -> None:
+        """Remove the connection from source's outlet to sink's inlet.
 
+        Takes the same arguments as ``link()``. Duplicates of the connection
+        are removed with it.
+
+        Raises
+        ------
+        PdConnectionError
+            If no such connection exists.
+        """
+        if isinstance(source, Node.Outlet):
+            outlet = source.index
+            source = source.owner
+        target = Connection(source, outlet, sink, inlet)
+        kept = [c for c in self.connections if c != target]
+        if len(kept) == len(self.connections):
+            raise PdConnectionError(f"No connection {target!r} in patch")
+        self.connections = kept
+
+    def remove(self, node: Node) -> None:
+        """Remove *node* and every connection to or from it.
+
+        Raises
+        ------
+        NodeNotFoundError
+            If *node* is not in this patch.
+        """
+        self._index_of(node, "Removed")
+        self._remove_nodes({id(node)})
+
+    def replace(self, old: Node, text: str, *, escaped: bool = False) -> Obj:
+        """Swap *old* for a new object box, keeping its position and connections.
+
+        Each kept connection is checked against the new object's ports, as
+        ``link()`` would check it. On error nothing changes.
+
+        Parameters
+        ----------
+        old : Node
+            The node to replace.
+        text : str
+            Object text for the replacement, e.g. ``'phasor~ 440'``.
+        escaped : bool, optional
+            Set True when *text* is already in PureData's escaped form.
+
+        Returns
+        -------
+        Obj
+            The new node, at *old*'s place in the node list.
+
+        Raises
+        ------
+        NodeNotFoundError
+            If *old* is not in this patch.
+        PdConnectionError
+            If a kept connection does not fit the new object, while
+            ``validate_links`` is True.
+        """
+        index = self._index_of(old, "Replaced")
+        x_pos, y_pos = old.parameters.get("x_pos", 0), old.parameters.get("y_pos", 0)
+        new = self._make_obj(text, x_pos, y_pos, escaped=escaped)
+        self._admit(new)
+
+        def swap(node: Node) -> Node:
+            return new if node is old else node
+
+        rewired = [
+            Connection(swap(c.source), c.outlet_index, swap(c.sink), c.inlet_index)
+            for c in self.connections
+        ]
+        for c in rewired:
+            if c.source is new or c.sink is new:
+                self._check_link(c.source, c.outlet_index, c.sink, c.inlet_index)
+
+        self.nodes[index] = new
+        self.connections = rewired
+        self._node_positions.pop(id(old), None)
+        self._node_positions[id(new)] = index
+        if id(old) in self._explicit_x:
+            self._explicit_x.add(id(new))
+        if self.layout.row_head is old:
+            self.layout.row_head = new
+        if self.layout.row_tail is old:
+            self.layout.row_tail = new
+        return new
+
+    def find(self, match: Union[str, Callable[[Node], bool]]) -> List[Node]:
+        """Return the nodes whose ``pd_class_name`` equals *match*, or for which
+        *match* returns True."""
+        if isinstance(match, str):
+            return [n for n in self.nodes if n.pd_class_name == match]
+        return [n for n in self.nodes if match(n)]
+
+    def _check_link(self, source: Node, outlet: int, sink: Node, inlet: int) -> None:
+        """Raise or warn, per ``validate_links``, if the connection cannot work."""
         if outlet < 0:
             raise PdConnectionError(f"Outlet index must be non-negative, got {outlet}")
         if inlet < 0:
             raise PdConnectionError(f"Inlet index must be non-negative, got {inlet}")
+        for node in (source, sink):
+            if not node.occupies_connect_index:
+                raise PdConnectionError(f"{node!r} is not an object and cannot be connected")
 
         if source.num_outlets is not None and outlet >= source.num_outlets:
             self._reject_link(
@@ -3601,30 +3917,39 @@ class Patcher:
                 f"Inlet index {inlet} out of range for {sink!r} "
                 f"(has {sink.num_inlets} inlet{'s' if sink.num_inlets != 1 else ''})"
             )
+        mismatch = _signal_mismatch(source, outlet, sink, inlet)
+        if mismatch is not None:
+            self._reject_link(mismatch)
 
-        self.connections.append(Connection(source_index, outlet, sink_index, inlet))
+    def _connect_indices(self) -> Dict[int, int]:
+        """Map ``id(node)`` to its ``#X connect`` index.
 
-    def _connect_index_of(self, node: Node, role: str) -> int:
-        """Return *node*'s ``#X connect`` index.
-
-        Equal to the list position until a node that takes no index is added,
-        after which it is the count of index-taking nodes before it. The prefix
-        sums are cached against the node count, so the link pass over a parsed
-        patch rebuilds them once rather than per connection.
+        ``#X declare``, ``#A`` array data and other statements sit in the node
+        list without taking an index, so the index is not the list position.
         """
-        position = self._index_of(node, role)
-        if not self._has_unindexed:
-            return position
-        if self._connect_prefix_len != len(self.nodes):
-            prefix: List[int] = []
-            count = 0
-            for existing in self.nodes:
-                prefix.append(count)
-                if existing.occupies_connect_index:
-                    count += 1
-            self._connect_prefix = prefix
-            self._connect_prefix_len = len(self.nodes)
-        return self._connect_prefix[position]
+        indices: Dict[int, int] = {}
+        for node in self.nodes:
+            if node.occupies_connect_index:
+                indices[id(node)] = len(indices)
+        return indices
+
+    def _connect_tuples(self) -> List[Tuple[int, int, int, int]]:
+        """The connections as ``#X connect`` fields.
+
+        Raises
+        ------
+        NodeNotFoundError
+            If a connection names a node that is no longer in the patch.
+        """
+        indices = self._connect_indices()
+        result = []
+        for c in self.connections:
+            for node in (c.source, c.sink):
+                if id(node) not in indices:
+                    raise NodeNotFoundError(f"Connection endpoint {node!r} not found in patch")
+            source, sink = indices[id(c.source)], indices[id(c.sink)]
+            result.append((source, c.outlet_index, sink, c.inlet_index))
+        return result
 
     def add_raw(self, text: str, is_object: bool = False, after_connections: bool = False) -> Raw:
         """Append a statement the builder does not model, written back verbatim.
@@ -3639,8 +3964,6 @@ class Patcher:
         """
         node = Raw(text, is_object)
         node.after_connections = after_connections
-        if not node.occupies_connect_index:
-            self._has_unindexed = True
         self._register(node)
         return node
 
@@ -3648,7 +3971,6 @@ class Patcher:
         """Append a ``#X declare`` statement, written back verbatim."""
         node = Declare(declare)
         node.after_connections = after_connections
-        self._has_unindexed = True
         self._register(node)
         return node
 
@@ -3656,7 +3978,6 @@ class Patcher:
         """Append an ``#X coords`` statement no subpatch consumed."""
         node = Coords(coords)
         node.after_connections = after_connections
-        self._has_unindexed = True
         self._register(node)
         return node
 
@@ -3689,7 +4010,8 @@ class Patcher:
         """Raise or warn about an out-of-range connection, per ``validate_links``."""
         if self.validate_links:
             raise PdConnectionError(message)
-        warnings.warn(message, PdConnectionWarning, stacklevel=3)
+        # caller -> link() or replace() -> _check_link() -> here
+        warnings.warn(message, PdConnectionWarning, stacklevel=4)
 
     # Alias for symmetry with add_* methods
     add_link = link
@@ -3713,7 +4035,10 @@ class Patcher:
         connections, and moving one above them changes the file it wrote.
         """
         nodes_str = "".join(str(n) for n in self.nodes if not n.after_connections)
-        connections_str = "".join(str(c) for c in self.connections)
+        connections_str = "".join(
+            f"#X connect {src} {outlet} {sink} {inlet};\n"
+            for src, outlet, sink, inlet in self._connect_tuples()
+        )
         trailing_str = "".join(str(n) for n in self.nodes if n.after_connections)
         return f"{nodes_str}{connections_str}{trailing_str}"
 
@@ -3756,8 +4081,10 @@ class Patcher:
         """Validate all connections in the patch.
 
         Checks that:
+        - Both endpoints are in the patch
         - Outlet indices are within bounds (if num_outlets is specified on source node)
         - Inlet indices are within bounds (if num_inlets is specified on sink node)
+        - No signal outlet feeds a control-only inlet (where both port types are known)
         - Optionally detects cycles in the connection graph
 
         Parameters
@@ -3797,11 +4124,16 @@ class Patcher:
         >>> if errors:
         ...     print("Validation errors:", errors)
         """
-        errors = []
+        errors: List[str] = []
+        present = {id(n) for n in self.nodes}
 
         for conn in self.connections:
-            source_node = self.nodes[conn.source]
-            sink_node = self.nodes[conn.sink]
+            source_node = conn.source
+            sink_node = conn.sink
+            missing = [n for n in (source_node, sink_node) if id(n) not in present]
+            if missing:
+                errors.extend(f"Connection endpoint {n!r} not found in patch" for n in missing)
+                continue
 
             # Validate outlet index
             if source_node.num_outlets is not None:
@@ -3822,6 +4154,10 @@ class Patcher:
                     )
                 elif conn.inlet_index < 0:
                     errors.append(f"Negative inlet index {conn.inlet_index} on {sink_node!r}")
+
+            mismatch = _signal_mismatch(source_node, conn.outlet_index, sink_node, conn.inlet_index)
+            if mismatch is not None:
+                errors.append(mismatch)
 
         # Check for cycles if requested
         if check_cycles:
@@ -3868,11 +4204,11 @@ class Patcher:
         stack on a patch a few thousand nodes deep, and ``validate_connections()``
         calls this by default.
         """
-        # Build adjacency list
+        # Build adjacency list over node-list positions
         adjacency: Dict[int, List[int]] = {i: [] for i in range(len(self.nodes))}
-        for conn in self.connections:
-            if conn.sink not in adjacency[conn.source]:
-                adjacency[conn.source].append(conn.sink)
+        for source, sink in self._position_edges():
+            if sink not in adjacency[source]:
+                adjacency[source].append(sink)
 
         cycles: List[List[int]] = []
         visited: Set[int] = set()
@@ -3910,6 +4246,18 @@ class Patcher:
 
         return cycles
 
+    def _position_edges(self) -> List[Tuple[int, int]]:
+        """Each connection as a (source, sink) pair of positions in ``self.nodes``.
+
+        A connection whose endpoint has left the patch is skipped.
+        """
+        positions = {id(n): i for i, n in enumerate(self.nodes)}
+        return [
+            (positions[id(c.source)], positions[id(c.sink)])
+            for c in self.connections
+            if id(c.source) in positions and id(c.sink) in positions
+        ]
+
     def get_connection_stats(self) -> Dict[str, Any]:
         """Get statistics about connections in the patch.
 
@@ -3937,8 +4285,8 @@ class Patcher:
         max_outlet = 0
 
         for conn in self.connections:
-            connected_nodes.add(conn.source)
-            connected_nodes.add(conn.sink)
+            connected_nodes.add(id(conn.source))
+            connected_nodes.add(id(conn.sink))
             max_inlet = max(max_inlet, conn.inlet_index)
             max_outlet = max(max_outlet, conn.outlet_index)
 
@@ -4029,29 +4377,26 @@ class Patcher:
             return max(min_node_width, len(text) * char_width + 16)
 
         # Calculate node dimensions and bounds
-        node_info: List[Optional[Dict[str, Any]]] = []
+        node_info: Dict[int, Dict[str, Any]] = {}
         min_x, min_y = float("inf"), float("inf")
         max_x, max_y = 0.0, 0.0
 
         for node in self.nodes:
             if node.hidden:
-                node_info.append(None)
                 continue
 
             x, y = node.position
             text = get_node_text(node)
             width = get_node_width(text)
 
-            node_info.append(
-                {
-                    "x": x,
-                    "y": y,
-                    "width": width,
-                    "height": node_height,
-                    "text": text,
-                    "type": type(node).__name__,
-                }
-            )
+            node_info[id(node)] = {
+                "x": x,
+                "y": y,
+                "width": width,
+                "height": node_height,
+                "text": text,
+                "type": type(node).__name__,
+            }
 
             min_x = min(min_x, x)
             min_y = min(min_y, y)
@@ -4091,8 +4436,8 @@ class Patcher:
         # Draw connections first (behind nodes)
         lines.append("  <!-- Connections -->")
         for conn in self.connections:
-            source_info = node_info[conn.source] if conn.source < len(node_info) else None
-            sink_info = node_info[conn.sink] if conn.sink < len(node_info) else None
+            source_info = node_info.get(id(conn.source))
+            sink_info = node_info.get(id(conn.sink))
 
             if source_info is None or sink_info is None:
                 continue
@@ -4115,10 +4460,7 @@ class Patcher:
         # Draw nodes
         lines.append("")
         lines.append("  <!-- Nodes -->")
-        for i, info in enumerate(node_info):
-            if info is None:
-                continue
-
+        for info in node_info.values():
             x = int(info["x"]) + offset_x
             y = int(info["y"]) + offset_y
             w = int(info["width"])
@@ -4184,45 +4526,21 @@ class Patcher:
         with open(filename, "w", encoding="utf-8") as f:
             f.write(self.to_svg(**kwargs))
 
-    def _remap_after_removal(self, indices_to_remove: Set[int]) -> None:
-        """Rebuild node and connection lists after removing nodes at *indices_to_remove*.
+    def _remove_nodes(self, ids: Set[int]) -> None:
+        """Drop the nodes whose ``id()`` is in *ids*, and every connection touching one.
 
-        Connections that reference any removed node are dropped. Surviving
-        connections have their source/sink indices remapped to match the
-        compacted node list. The layout state is reset because row_head/row_tail
-        may reference removed nodes.
+        The layout is reset if its row anchors were removed.
         """
-        if not indices_to_remove:
+        if not ids:
             return
-
-        # Build old -> new index mapping
-        old_to_new: Dict[int, int] = {}
-        new_idx = 0
-        for old_idx in range(len(self.nodes)):
-            if old_idx not in indices_to_remove:
-                old_to_new[old_idx] = new_idx
-                new_idx += 1
-
-        # Rebuild nodes
-        self.nodes = [n for i, n in enumerate(self.nodes) if i not in indices_to_remove]
-
-        # Filter and remap connections
-        new_connections: List[Connection] = []
-        for conn in self.connections:
-            if conn.source in indices_to_remove or conn.sink in indices_to_remove:
-                continue
-            new_connections.append(
-                Connection(
-                    old_to_new[conn.source],
-                    conn.outlet_index,
-                    old_to_new[conn.sink],
-                    conn.inlet_index,
-                )
-            )
-        self.connections = new_connections
-
-        # Layout anchors may reference removed nodes
-        self.layout.reset()
+        self.nodes = [n for n in self.nodes if id(n) not in ids]
+        self.connections = [
+            c for c in self.connections if id(c.source) not in ids and id(c.sink) not in ids
+        ]
+        self._explicit_x -= ids
+        anchors = (self.layout.row_head, self.layout.row_tail)
+        if any(a is not None and id(a) in ids for a in anchors):
+            self.layout.reset()
 
     def optimize(
         self,
@@ -4284,22 +4602,21 @@ class Patcher:
         initial_connection_count = len(self.connections)
 
         # --- Pass 1: Deduplicate connections ---
-        seen: Set[Tuple[int, int, int, int]] = set()
+        seen: Set[Connection] = set()
         deduped: List[Connection] = []
         for conn in self.connections:
-            key = (conn.source, conn.outlet_index, conn.sink, conn.inlet_index)
-            if key not in seen:
-                seen.add(key)
+            if conn not in seen:
+                seen.add(conn)
                 deduped.append(conn)
         stats["duplicates_removed"] = len(self.connections) - len(deduped)
         self.connections = deduped
 
         # --- Pass 2: Pass-through collapse ---
-        removal_set: Set[int] = set()
+        removal_set: Set[int] = set()  # id() of nodes to remove
         if collapsible_objects:
             # Build inverse indices for O(1) lookup
-            conn_by_sink: Dict[int, List[Connection]] = {}
-            conn_by_source: Dict[int, List[Connection]] = {}
+            conn_by_sink: Dict[Node, List[Connection]] = {}
+            conn_by_source: Dict[Node, List[Connection]] = {}
             for c in self.connections:
                 conn_by_sink.setdefault(c.sink, []).append(c)
                 conn_by_source.setdefault(c.source, []).append(c)
@@ -4310,9 +4627,9 @@ class Patcher:
             # collapsible nodes are adjacent: the bypass for the first would
             # point at the second, which is itself about to be removed, and the
             # whole chain would be dropped instead of joined.
-            bypass: Dict[int, Tuple[Connection, Connection]] = {}
+            bypass: Dict[Node, Tuple[Connection, Connection]] = {}
 
-            for idx, node in enumerate(self.nodes):
+            for node in self.nodes:
                 if not isinstance(node, Obj):
                     continue
                 text_parts = node.parameters["text"].split()
@@ -4326,16 +4643,16 @@ class Patcher:
                 if node.num_inlets != 1 or node.num_outlets != 1:
                     continue
                 # Find incoming and outgoing connections
-                incoming = conn_by_sink.get(idx, [])
-                outgoing = conn_by_source.get(idx, [])
+                incoming = conn_by_sink.get(node, [])
+                outgoing = conn_by_source.get(node, [])
                 if len(incoming) != 1 or len(outgoing) != 1:
                     continue
                 inc = incoming[0]
                 out = outgoing[0]
-                bypass[idx] = (inc, out)
+                bypass[node] = (inc, out)
                 conns_to_remove.add(id(inc))
                 conns_to_remove.add(id(out))
-                removal_set.add(idx)
+                removal_set.add(id(node))
                 stats["pass_throughs_collapsed"] += 1
 
             conns_to_add = _resolve_bypasses(bypass)
@@ -4347,13 +4664,11 @@ class Patcher:
         # --- Pass 3: Unused element removal ---
         connected_nodes: Set[int] = set()
         for conn in self.connections:
-            connected_nodes.add(conn.source)
-            connected_nodes.add(conn.sink)
+            connected_nodes.add(id(conn.source))
+            connected_nodes.add(id(conn.sink))
 
-        for idx, node in enumerate(self.nodes):
-            if idx in connected_nodes:
-                continue
-            if idx in removal_set:
+        for node in self.nodes:
+            if id(node) in connected_nodes or id(node) in removal_set:
                 continue
             if isinstance(node, _PROTECTED_TYPES):
                 continue
@@ -4361,11 +4676,11 @@ class Patcher:
                 continue
             if _has_active_send_receive(node):
                 continue
-            removal_set.add(idx)
+            removal_set.add(id(node))
 
         stats["nodes_removed"] = len(removal_set)
 
-        self._remap_after_removal(removal_set)
+        self._remove_nodes(removal_set)
 
         stats["connections_removed"] = initial_connection_count - len(self.connections)
 
@@ -4414,9 +4729,9 @@ class Patcher:
         outgoing: Dict[int, Set[int]] = {i: set() for i in range(n)}
         incoming: Dict[int, Set[int]] = {i: set() for i in range(n)}
 
-        for conn in self.connections:
-            outgoing[conn.source].add(conn.sink)
-            incoming[conn.sink].add(conn.source)
+        for source, sink in self._position_edges():
+            outgoing[source].add(sink)
+            incoming[sink].add(source)
 
         # Detect back-edges via iterative DFS to break cycles
         back_edges: Set[Tuple[int, int]] = set()

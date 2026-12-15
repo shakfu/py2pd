@@ -38,6 +38,7 @@ from .api import (
     PdConnectionWarning,
     SubpatchIOOrderWarning,
     lookup_object_io,
+    lookup_signal_ports,
 )
 from .ast import (
     ParseError,
@@ -72,6 +73,7 @@ __all__ = [
     "ParseError",
     # Object registry
     "lookup_object_io",
+    "lookup_signal_ports",
     # Layout constants
     "ROW_HEIGHT",
     "COLUMN_WIDTH",

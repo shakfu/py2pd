@@ -175,6 +175,7 @@ def validate_patch(
     use_declare_paths: bool = True,
     check_receivers: Optional[Sequence[str]] = None,
     work_dir: Optional[str] = None,
+    dsp: bool = True,
 ) -> ValidationResult:
     """Validate a PureData patch by loading it in libpd.
 
@@ -201,6 +202,10 @@ def validate_patch(
         temp directory, where a patch's sibling abstractions will not resolve --
         pass the directory the patch belongs to when it references neighbouring
         ``.pd`` files, or validation will report them as missing objects.
+    dsp : bool
+        Switch DSP on after loading (default ``True``). PureData reports a
+        signal outlet wired to a control-only inlet, and a DSP loop, only when
+        it builds the signal graph; loading alone is silent about both.
 
     Notes
     -----
@@ -235,6 +240,7 @@ def validate_patch(
             use_declare_paths=use_declare_paths,
             check_receivers=check_receivers,
             work_dir=work_dir,
+            dsp=dsp,
         )
 
 
@@ -247,6 +253,7 @@ def _validate_locked(
     use_declare_paths: bool,
     check_receivers: Optional[Sequence[str]],
     work_dir: Optional[str],
+    dsp: bool,
 ) -> ValidationResult:
     """Body of :func:`validate_patch`, run while holding the libpd lock."""
 
@@ -287,6 +294,8 @@ def _validate_locked(
         tmp_dir = os.path.dirname(tmp_path)
         tmp_name = os.path.basename(tmp_path)
         patch_id = cypd.open_patch(tmp_name, tmp_dir)
+        if dsp:
+            cypd.dsp(True)  # builds the signal graph, which reports what loading does not
 
         # Flush any remaining print fragments
         acc.flush()
@@ -318,6 +327,8 @@ def _validate_locked(
             log=list(acc.lines),
         )
     finally:
+        if dsp:
+            cypd.dsp(False)
         if patch_id is not None:
             try:
                 cypd.close_patch(patch_id)

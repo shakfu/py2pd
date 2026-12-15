@@ -6,6 +6,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **`Connection` holds node references, and `#X connect` indices are computed when the patch is written.** `Connection(source, outlet, sink, inlet)` now takes `Node`s, `conn.source` and `conn.sink` are nodes, and `Connection.__str__` is gone. Code that built connections from integers, or compared endpoints to integers, must use the nodes.
+
+  Stored indices went stale on every removal and were misread as list positions (see Fixed). The alternative was to keep integers and renumber after each edit. Every edit method would then repeat the `occupies_connect_index` numbering, and a missed path would write a wrong index silently. Now a connection to a node no longer in the patch raises `NodeNotFoundError` on write.
+
+- **`link()` rejects a signal outlet wired to a control-only inlet**, such as `osc~` into `print` or into `osc~`'s phase inlet. PureData loads the patch silently and drops the cord when DSP starts. Code that made such cords now raises, or warns under `validate_links=False`. `link()` also rejects a `#X declare`, `#X coords` or non-object `Raw` as an endpoint, since PureData cannot number one.
+
+- `optimize()` resets the layout only when it removes a row anchor. Resetting after any removal placed the next node over the first.
+
+- **`validate_patch()` switches DSP on after loading.** libpd reports a signal outlet wired to a control-only inlet, and a DSP loop, only when it builds the signal graph, so loading alone passed both. Patches with either now fail validation. Pass `dsp=False` for the previous behaviour.
+
+- `HeavyPatcher` enforces the hvcc subset in `_admit()`, which `replace()` also calls, instead of `_register()`.
+
+### Added
+
+- `Patcher.remove()`, `unlink()`, `replace()` and `find()`. `replace()` re-checks each kept cord against the new object's ports and changes nothing on error.
+
+- `lookup_signal_ports()` and `Node.signal_inlets` / `signal_outlets`, filled for registry objects, GUIs, messages and subpatches. `validate_connections()` reports signal-to-control cords too. The table was measured against PureData 0.57 with DSP on. `tests/test_signal_ports.py` re-checks all 269 claims in two PureData runs, one for the cords claimed valid and one counting rejections of the cords claimed invalid.
+
+- An abstraction given a `source_path` gets its signal ports from the file's top-level `inlet~`/`outlet~` objects, numbered by x position as PureData numbers them. Ports stay unknown when counts are passed explicitly or come from a registry, which holds counts only.
+
+- `registry=` on `Patcher`, `to_builder()` and `lookup_object_io()`, taking `discover_externals()` output so discovered abstractions are validated. Built-in classes take precedence, as in PureData. `add_abstraction()` without `source_path` falls back to it.
+
+- A `py2pd` command (and `python -m py2pd`) with `validate`, `optimize`, `svg` and `rename`. `validate` walks subpatches and exits 1 on any problem.
+
+### Fixed
+
+- **The graph passes read `#X connect` indices as node-list positions.** Since 0.2.3 a `#X declare`, `#A` or `#X f` sits in `Patcher.nodes` without taking an index, so in a patch read with `to_builder()` the two differ. `optimize()` then judged the wrong nodes connected: on a three-line patch with a declare it deleted the connected `dac~` and wrote `#X connect 0 0 1 0` against a single object. `detect_cycles()`, `auto_layout()`, `to_svg()` and `validate_connections()` saw the same wrong nodes.
+
+- **`optimize()` deleted carried statements.** `Raw`, `Declare` and `Coords` nodes are never connected and were not protected, so pass 3 removed every `#X declare`, `#X scalar` and unconsumed `#X coords`.
+
 ## [0.2.3]
 
 ### Changed

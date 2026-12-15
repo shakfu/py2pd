@@ -746,17 +746,21 @@ class TestIEMConstants:
 class TestConnection:
     """Tests for Connection class."""
 
-    def test_str_format(self):
-        conn = Connection(0, 0, 1, 0)
-        result = str(conn)
-        assert result == "#X connect 0 0 1 0;\n"
+    def test_written_as_connect_indices(self):
+        p = Patcher()
+        osc = p.add("osc~ 440")
+        dac = p.add("dac~")
+        p.link(osc, dac, inlet=1)
+        assert "#X connect 0 0 1 1;" in str(p)
+
+    def test_equality_is_by_node_identity(self):
+        a, b = Obj(0, 0, "osc~"), Obj(0, 0, "osc~")
+        assert Connection(a, 0, a, 0) == Connection(a, 0, a, 0)
+        assert Connection(a, 0, a, 0) != Connection(b, 0, a, 0)
 
     def test_repr(self):
-        conn = Connection(2, 1, 3, 0)
-        repr_str = repr(conn)
-        assert "Connection" in repr_str
-        assert "2" in repr_str
-        assert "1" in repr_str
+        conn = Connection(Obj(0, 0, "osc~"), 1, Obj(0, 0, "dac~"), 0)
+        assert repr(conn) == "Connection(Obj(0, 0, 'osc~'), 1, Obj(0, 0, 'dac~'), 0)"
 
 
 class TestPatcher:
@@ -874,8 +878,8 @@ class TestPatcher:
         patch.link(obj1, obj2)
         assert len(patch.connections) == 1
         conn = patch.connections[0]
-        assert conn.source == 0  # obj1 index
-        assert conn.sink == 1  # obj2 index
+        assert conn.source is obj1
+        assert conn.sink is obj2
 
     def test_link_multiple_inlets(self):
         patch = Patcher()
@@ -1373,7 +1377,8 @@ class TestValidateConnections:
         patch.add("osc~ 440", num_inlets=2, num_outlets=1)
         # Manually add a bad connection (outlet index 5 on a node with 1 outlet)
         patch.nodes.append(Obj(0, 0, "test"))
-        patch.connections.append(Connection(0, 5, 1, 0))  # outlet 5 doesn't exist
+        # outlet 5 does not exist
+        patch.connections.append(Connection(patch.nodes[0], 5, patch.nodes[1], 0))
 
         with pytest.raises(InvalidConnectionError) as exc_info:
             patch.validate_connections(check_cycles=False)
@@ -1385,7 +1390,7 @@ class TestValidateConnections:
         patch.add("osc~ 440", num_inlets=2, num_outlets=1)
         patch.add("dac~", num_inlets=2, num_outlets=0)
         # Manually add a bad connection (inlet index 5 on a node with 2 inlets)
-        patch.connections.append(Connection(0, 0, 1, 5))
+        patch.connections.append(Connection(patch.nodes[0], 0, patch.nodes[1], 5))
 
         with pytest.raises(InvalidConnectionError) as exc_info:
             patch.validate_connections(check_cycles=False)
@@ -1397,8 +1402,8 @@ class TestValidateConnections:
         patch.add("a", num_inlets=1, num_outlets=1)
         patch.add("b", num_inlets=1, num_outlets=1)
         # Add two bad connections
-        patch.connections.append(Connection(0, 5, 1, 0))  # bad outlet
-        patch.connections.append(Connection(0, 0, 1, 5))  # bad inlet
+        patch.connections.append(Connection(patch.nodes[0], 5, patch.nodes[1], 0))  # bad outlet
+        patch.connections.append(Connection(patch.nodes[0], 0, patch.nodes[1], 5))  # bad inlet
 
         with pytest.raises(InvalidConnectionError) as exc_info:
             patch.validate_connections(check_cycles=False)
@@ -1410,7 +1415,7 @@ class TestValidateConnections:
         patch.add("a")  # num_inlets/num_outlets = None
         patch.add("b")
         # Add connection with large indices - should pass since no counts specified
-        patch.connections.append(Connection(0, 100, 1, 100))
+        patch.connections.append(Connection(patch.nodes[0], 100, patch.nodes[1], 100))
         # Should not raise
         errors = patch.validate_connections(check_cycles=False)
         assert errors == []
@@ -1420,7 +1425,7 @@ class TestValidateConnections:
         patch.add_msg("hello")  # default: 1 inlet, 1 outlet
         patch.add_msg("world")
         # Add bad connection - msg only has outlet 0
-        patch.connections.append(Connection(0, 2, 1, 0))
+        patch.connections.append(Connection(patch.nodes[0], 2, patch.nodes[1], 0))
 
         with pytest.raises(InvalidConnectionError):
             patch.validate_connections(check_cycles=False)
@@ -1445,7 +1450,7 @@ class TestCycleDetection:
         b = patch.add("b")
         patch.link(a, b)
         # Manually create cycle: b -> a (in addition to a -> b)
-        patch.connections.append(Connection(1, 0, 0, 0))
+        patch.connections.append(Connection(patch.nodes[1], 0, patch.nodes[0], 0))
 
         cycles = patch.detect_cycles()
         assert len(cycles) >= 1
@@ -1460,7 +1465,7 @@ class TestCycleDetection:
         patch = Patcher()
         patch.add("delwrite~ loop")
         # Self-connection
-        patch.connections.append(Connection(0, 0, 0, 0))
+        patch.connections.append(Connection(patch.nodes[0], 0, patch.nodes[0], 0))
 
         cycles = patch.detect_cycles()
         assert len(cycles) >= 1
@@ -1471,7 +1476,7 @@ class TestCycleDetection:
         b = patch.add("b")
         patch.link(a, b)
         # Create cycle
-        patch.connections.append(Connection(1, 0, 0, 0))
+        patch.connections.append(Connection(patch.nodes[1], 0, patch.nodes[0], 0))
 
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
@@ -1486,7 +1491,7 @@ class TestCycleDetection:
         a = patch.add("a")
         b = patch.add("b")
         patch.link(a, b)
-        patch.connections.append(Connection(1, 0, 0, 0))
+        patch.connections.append(Connection(patch.nodes[1], 0, patch.nodes[0], 0))
 
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
@@ -1526,8 +1531,8 @@ class TestConnectionStats:
         patch.add("a")
         patch.add("b")
         # Connect a[0] -> b[0] and a[1] -> b[2]
-        patch.connections.append(Connection(0, 0, 1, 0))
-        patch.connections.append(Connection(0, 1, 1, 2))
+        patch.connections.append(Connection(patch.nodes[0], 0, patch.nodes[1], 0))
+        patch.connections.append(Connection(patch.nodes[0], 1, patch.nodes[1], 2))
 
         stats = patch.get_connection_stats()
         assert stats["max_outlets_used"] == 1
@@ -1570,8 +1575,8 @@ class TestValidationIntegration:
         patch = Patcher()
         patch.add("osc~ 440", num_inlets=2, num_outlets=1)
         patch.add("dac~", num_inlets=2, num_outlets=0)
-        # Manually add connection from non-existent outlet
-        patch.connections.append(Connection(0, 3, 1, 0))  # osc has only 1 outlet
+        # Manually add connection from non-existent outlet (osc has only 1)
+        patch.connections.append(Connection(patch.nodes[0], 3, patch.nodes[1], 0))
 
         with pytest.raises(InvalidConnectionError):
             patch.validate_connections()
@@ -1591,7 +1596,7 @@ class TestValidationIntegration:
         assert errors == []
 
         # Now create an actual graph cycle: c -> a
-        patch.connections.append(Connection(2, 0, 0, 0))
+        patch.connections.append(Connection(patch.nodes[2], 0, patch.nodes[0], 0))
 
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
@@ -2009,9 +2014,9 @@ class TestLinkWithOutlet:
         patch.link(osc[0], dac)
         assert len(patch.connections) == 1
         conn = patch.connections[0]
-        assert conn.source == 0
+        assert conn.source is osc
         assert conn.outlet_index == 0
-        assert conn.sink == 1
+        assert conn.sink is dac
         assert conn.inlet_index == 0
 
     def test_link_with_outlet_non_zero(self):
@@ -2625,9 +2630,8 @@ class TestOptimize:
         assert len(p.nodes) == 2
         assert p.nodes[0] is a
         assert p.nodes[1] is b
-        # Connection should be remapped: 0->2 becomes 0->1
-        assert p.connections[0].source == 0
-        assert p.connections[0].sink == 1
+        # The written index is remapped: 0->2 becomes 0->1
+        assert "#X connect 0 0 1 0;" in str(p)
 
     def test_remap_remove_first(self):
         p = Patcher()
@@ -2637,8 +2641,7 @@ class TestOptimize:
         p.link(a, b)
         p.optimize()
         assert len(p.nodes) == 2
-        assert p.connections[0].source == 0
-        assert p.connections[0].sink == 1
+        assert "#X connect 0 0 1 0;" in str(p)
 
     def test_remap_remove_last(self):
         p = Patcher()
@@ -2648,8 +2651,7 @@ class TestOptimize:
         p.link(a, b)
         p.optimize()
         assert len(p.nodes) == 2
-        assert p.connections[0].source == 0
-        assert p.connections[0].sink == 1
+        assert "#X connect 0 0 1 0;" in str(p)
 
     def test_remap_remove_multiple(self):
         p = Patcher()
@@ -2664,10 +2666,7 @@ class TestOptimize:
         p.optimize()
         assert len(p.nodes) == 3
         assert p.nodes == [a, b, c]
-        assert p.connections[0].source == 0
-        assert p.connections[0].sink == 1
-        assert p.connections[1].source == 1
-        assert p.connections[1].sink == 2
+        assert "#X connect 0 0 1 0;\n#X connect 1 0 2 0;" in str(p)
 
     # -- Serialization after optimize --
 
@@ -2709,7 +2708,7 @@ class TestOptimize:
 
     def test_passthrough_collapse_bang(self):
         p = Patcher()
-        a = p.add("osc~ 440")
+        a = p.add("metro 100")
         b = p.add("bang")
         c = p.add("dac~")
         p.link(a, b)
@@ -2719,12 +2718,11 @@ class TestOptimize:
         assert b not in p.nodes
         assert len(p.nodes) == 2
         assert len(p.connections) == 1
-        assert p.connections[0].source == 0
-        assert p.connections[0].sink == 1
+        assert (p.connections[0].source, p.connections[0].sink) == (a, c)
 
     def test_no_collapse_when_has_args(self):
         p = Patcher()
-        a = p.add("osc~ 440")
+        a = p.add("metro 100")
         b = p.add("bang 100")  # has args
         c = p.add("dac~")
         p.link(a, b)
@@ -2734,7 +2732,7 @@ class TestOptimize:
 
     def test_no_collapse_when_multi_connections(self):
         p = Patcher()
-        a = p.add("osc~ 440")
+        a = p.add("metro 100")
         b = p.add("bang")
         c = p.add("dac~")
         d = p.add("print")
@@ -2746,7 +2744,7 @@ class TestOptimize:
 
     def test_no_collapse_when_not_in_set(self):
         p = Patcher()
-        a = p.add("osc~ 440")
+        a = p.add("metro 100")
         b = p.add("bang")
         c = p.add("dac~")
         p.link(a, b)
@@ -2757,7 +2755,7 @@ class TestOptimize:
     def test_default_no_collapse(self):
         """Empty collapsible_objects means no collapse."""
         p = Patcher()
-        a = p.add("osc~ 440")
+        a = p.add("metro 100")
         b = p.add("bang")
         c = p.add("dac~")
         p.link(a, b)
@@ -2768,7 +2766,7 @@ class TestOptimize:
     def test_passthrough_collapse_of_a_chain_keeps_the_signal_path(self):
         """Adjacent collapsible nodes must join end to end, not disconnect."""
         p = Patcher()
-        source = p.add("osc~ 440")
+        source = p.add("metro 100")
         first = p.add("bang")
         second = p.add("bang")
         sink = p.add("dac~")
@@ -2781,11 +2779,11 @@ class TestOptimize:
         assert result["pass_throughs_collapsed"] == 2
         assert p.nodes == [source, sink]
         assert len(p.connections) == 1
-        assert (p.connections[0].source, p.connections[0].sink) == (0, 1)
+        assert (p.connections[0].source, p.connections[0].sink) == (source, sink)
 
     def test_passthrough_collapse_of_a_long_chain(self):
         p = Patcher()
-        source = p.add("osc~ 440")
+        source = p.add("metro 100")
         previous = source
         for _ in range(5):
             node = p.add("bang")
@@ -2798,11 +2796,11 @@ class TestOptimize:
 
         assert result["pass_throughs_collapsed"] == 5
         assert p.nodes == [source, sink]
-        assert [(c.source, c.sink) for c in p.connections] == [(0, 1)]
+        assert [(c.source, c.sink) for c in p.connections] == [(source, sink)]
 
     def test_passthrough_collapse_preserves_outlet_and_inlet_indices(self):
         p = Patcher()
-        source = p.add("osc~ 440", num_outlets=3)
+        source = p.add("metro 100", num_outlets=3)
         middle = p.add("bang")
         sink = p.add("dac~")
         p.link(source, middle, outlet=2)
@@ -2817,7 +2815,7 @@ class TestOptimize:
     def test_no_collapse_multi_inlet(self):
         """Obj with >1 inlet should not be collapsed."""
         p = Patcher()
-        a = p.add("osc~ 440")
+        a = p.add("metro 100")
         b = p.add("+", num_inlets=2, num_outlets=1)
         c = p.add("dac~")
         p.link(a, b)
@@ -2862,7 +2860,7 @@ class TestOptimize:
 
     def test_recursive_subpatch_optimization(self):
         inner = Patcher()
-        inlet_obj = inner.add("inlet")
+        inlet_obj = inner.add("inlet~")
         ia = inner.add("osc~ 440")
         ib = inner.add("dac~")
         inner.add("abs")  # unused
@@ -2904,15 +2902,26 @@ class TestOptimize:
         result = p.optimize()
         assert result["nodes_removed"] == 0
 
-    def test_layout_reset_after_optimize(self):
+    def test_layout_reset_when_an_anchor_is_removed(self):
+        p = Patcher()
+        a = p.add("osc~ 440")
+        b = p.add("dac~")
+        p.link(a, b)
+        p.add("abs")  # the row anchor, and unused
+        p.optimize()
+        assert p.layout.row_head is None
+        assert p.layout.row_tail is None
+
+    def test_layout_kept_when_anchors_survive(self):
+        """Resetting would place the next node over the first one."""
         p = Patcher()
         a = p.add("osc~ 440")
         p.add("abs")
         b = p.add("dac~")
         p.link(a, b)
         p.optimize()
-        assert p.layout.row_head is None
-        assert p.layout.row_tail is None
+        assert p.layout.row_head is b
+        assert p.add("print").position[1] > b.position[1]
 
     def test_connections_removed_stat(self):
         """connections_removed counts duplicates plus connections dropped by node removal."""
@@ -3234,9 +3243,7 @@ class TestNodeIndexCache:
         inserted = Obj(0, 0, "dac~")
         p.nodes.insert(0, inserted)  # bypasses _register entirely
         p.link(first, inserted)
-        conn = p.connections[0]
-        assert p.nodes[conn.source] is first
-        assert p.nodes[conn.sink] is inserted
+        assert "#X connect 1 0 0 0;" in str(p)
 
     def test_indices_are_correct_after_optimize_removes_nodes(self):
         p = Patcher()
@@ -3248,8 +3255,7 @@ class TestNodeIndexCache:
         assert p.nodes == [osc, dac]  # the middle node is gone, so indices shifted
         extra = p.add("*~ 0.5")
         p.link(osc, extra)
-        assert p.nodes[p.connections[-1].source] is osc
-        assert p.nodes[p.connections[-1].sink] is extra
+        assert "#X connect 0 0 2 0;" in str(p)
 
     def test_missing_node_still_raises(self):
         p = Patcher()

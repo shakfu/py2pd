@@ -34,7 +34,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Any, Callable, Optional, Sequence, Union
+from typing import Any, Optional, Sequence, Union
 
 from ..api import LayoutManager, Node, Obj, Patcher, Subpatch
 from ..ast import PdElement, PdPatch, PdSubpatch, serialize
@@ -485,10 +485,10 @@ class HeavyPatcher(Patcher):
             escaped=escaped,
         )
 
-    def _register(self, node: Node, pos_update: Optional[Callable[[Node], None]] = None) -> None:
+    def _admit(self, node: Node) -> None:
         """Reject unsupported objects however they were added.
 
-        Every ``add_*`` method funnels through ``Patcher._register()``, so
+        Every ``add_*`` method and ``replace()`` call ``Patcher._admit()``, so
         validating here covers the GUI constructors, ``add_subpatch()`` and the
         rest -- not only ``add()``, which is all the previous override caught.
         """
@@ -497,7 +497,6 @@ class HeavyPatcher(Patcher):
             errs = _check_object_supported(class_name, self.generators)
             if errs:
                 raise HvccUnsupportedError([class_name])
-        super()._register(node, pos_update)
 
     def add_param(
         self,

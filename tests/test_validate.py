@@ -216,6 +216,7 @@ class TestConcurrentFirstUse:
         module.open_patch = lambda name, directory: 1
         module.close_patch = lambda patch_id: None
         module.exists = lambda name: True
+        module.dsp = lambda on=True: None
         return module
 
     def test_init_runs_once_under_concurrency(self, monkeypatch):
@@ -379,6 +380,34 @@ class TestValidatePatchIntegration:
             include_default_paths=False,
         )
         assert result.ok is True
+
+    def _signal_into_control(self) -> Patcher:
+        # Built past link(), which would refuse the cord.
+        from py2pd.api import Connection
+
+        p = Patcher()
+        osc, out = p.add("osc~ 440"), p.add("print")
+        p.connections.append(Connection(osc, 0, out, 0))
+        return p
+
+    def test_signal_into_control_inlet_is_an_error(self):
+        from py2pd.integrations.cypd import validate_patch
+
+        result = validate_patch(self._signal_into_control())
+        assert result.ok is False
+        assert any("nonsignal inlet" in e for e in result.errors)
+
+    def test_loading_alone_does_not_see_it(self):
+        from py2pd.integrations.cypd import validate_patch
+
+        assert validate_patch(self._signal_into_control(), dsp=False).ok is True
+
+    def test_dsp_is_off_afterwards(self):
+        """A later validation must not inherit a running signal graph."""
+        from py2pd.integrations.cypd import validate_patch
+
+        validate_patch(self._signal_into_control())
+        assert validate_patch(self._signal_into_control(), dsp=False).ok is True
 
     def test_log_populated(self):
         from py2pd.integrations.cypd import validate_patch

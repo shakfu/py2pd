@@ -259,7 +259,7 @@ def error_handling_demo():
     # Manually add an invalid connection (outlet 5 doesn't exist)
     from py2pd.api import Connection
 
-    p3.connections.append(Connection(0, 5, 1, 0))
+    p3.connections.append(Connection(p3.nodes[0], 5, p3.nodes[1], 0))
 
     try:
         p3.validate_connections(check_cycles=False)

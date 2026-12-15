@@ -40,6 +40,9 @@ extras = [
     "hvcc",
 ]
 
+[project.scripts]
+py2pd = "py2pd.cli:main"
+
 [project.urls]
 Homepage = "https://github.com/shakfu/py2pd"
 Repository = "https://github.com/shakfu/py2pd"
