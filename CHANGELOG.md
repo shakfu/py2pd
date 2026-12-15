@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0]
+
 ### Changed
 
 - **`Connection` holds node references, and `#X connect` indices are computed when the patch is written.** `Connection(source, outlet, sink, inlet)` now takes `Node`s, `conn.source` and `conn.sink` are nodes, and `Connection.__str__` is gone. Code that built connections from integers, or compared endpoints to integers, must use the nodes.

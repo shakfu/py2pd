@@ -93,4 +93,4 @@ __all__ = [
     "extract_declare_paths",
 ]
 
-__version__ = "0.2.3"
+__version__ = "0.3.0"
