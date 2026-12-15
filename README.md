@@ -236,6 +236,12 @@ p = Patcher('patch.pd', canvas_x=100, canvas_y=80,
             canvas_width=640, canvas_height=480, font_size=12)
 ```
 
+**Comment nudging** (experimental) - write a comment that sits on a cord just right of it:
+
+```python
+p = Patcher('patch.pd', nudge_comments=True)
+```
+
 **Auto layout** - arrange by signal flow:
 
 ```python

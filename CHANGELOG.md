@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- `Patcher(nudge_comments=True)`, experimental and off by default: a comment whose left edge a cord crosses is written right of that cord, in the patch and its subpatches. Node positions do not change. Cords crossing a comment further right are left alone. Comment extents use font metrics measured at size 12 and scaled to other sizes, so they are estimates.
+
 ## [0.3.0]
 
 ### Changed

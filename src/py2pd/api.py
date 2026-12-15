@@ -1,5 +1,7 @@
 from collections import deque
+import copy
 from dataclasses import dataclass
+import math
 from pathlib import Path
 import re
 from typing import (
@@ -593,6 +595,46 @@ class Comment(Node):
         return f"Comment({p['x_pos']}, {p['y_pos']}, {p['content']!r})"
 
 
+# Comment nudging (Patcher(nudge_comments=True)). Font metrics are estimates:
+# 7 px per character and 14 px per line were measured at font 12 on PureData
+# 0.57, and other sizes scale from them.
+COMMENT_WRAP = 60  # characters per line of a comment with no width set
+COMMENT_CLEARANCE = 6  # pixels between a nudged comment and the cord it clears
+IOWIDTH = 7  # inlet/outlet width at zoom 1; a cord leaves from its middle
+
+
+def _font_metrics(font_size: int) -> Tuple[float, float]:
+    """Estimated (character width, line height) in pixels for *font_size*."""
+    return (font_size * 7 / 12, font_size * 14 / 12)
+
+
+def _port_x(node: "Node", index: int, count: Optional[int]) -> float:
+    """x of a cord at port *index* of *count*, spaced as PureData spaces ports.
+
+    An unknown *count* is taken as ``index + 1``, which puts the last known
+    port at the right edge.
+    """
+    x = node.position[0]
+    n = max(count or 0, index + 1)
+    if index == 0 or n < 2:
+        return x + IOWIDTH // 2
+    return x + (node.dimensions[0] - IOWIDTH) * index / (n - 1) + IOWIDTH // 2
+
+
+def _x_in_band(
+    seg: Tuple[float, float, float, float], top: float, bottom: float
+) -> Optional[Tuple[float, float]]:
+    """x-range of segment *seg* between *top* and *bottom*, or None if it misses."""
+    x0, y0, x1, y1 = seg
+    lo, hi = max(top, min(y0, y1)), min(bottom, max(y0, y1))
+    if lo > hi:
+        return None
+    if y0 == y1:
+        return (min(x0, x1), max(x0, x1))
+    xs = [x0 + (x1 - x0) * (y - y0) / (y1 - y0) for y in (lo, hi)]
+    return (min(xs), max(xs))
+
+
 # Default subpatch canvas dimensions (pixels)
 # Horizontal gap applied when spreading a subpatch's inlet/outlet objects so
 # PureData orders them by creation rather than by an arbitrary tie-break.
@@ -745,6 +787,10 @@ class Subpatch(Node):
         self.num_outlets = num_outlets
 
     def __str__(self) -> str:
+        return self._render({})
+
+    def _render(self, shifts: Dict[int, int]) -> str:
+        """The subpatch statements, with comment x positions from *shifts*."""
         p = self.parameters
         coords_line = ""
         carries_own_coords = any(isinstance(n, Coords) for n in self.src.nodes)
@@ -769,7 +815,7 @@ class Subpatch(Node):
             f"#N canvas {p['canvas_x']} {p['canvas_y']} "
             f"{self.canvas_width} {self.canvas_height} "
             f"{p['canvas_name']} {p['open_on_load']};\n"
-            f"{self.src._subpatch_str()}"
+            f"{self.src._subpatch_str(shifts)}"
             f"{coords_line}"
             f"{restore}"
         )
@@ -2542,6 +2588,7 @@ class Patcher:
         canvas_width: int = CANVAS_WIDTH,
         canvas_height: int = CANVAS_HEIGHT,
         font_size: int = CANVAS_FONT_SIZE,
+        nudge_comments: bool = False,
     ) -> None:
         """Initialize a new patch.
 
@@ -2569,6 +2616,10 @@ class Patcher:
             Window size written on the ``#N canvas`` line.
         font_size : int, optional
             Patch font size written on the ``#N canvas`` line (default: 10).
+        nudge_comments : bool, optional
+            Experimental. When True, a comment whose left edge a cord crosses
+            is written further right, clear of the cord, in this patch and its
+            subpatches. Node positions are not changed. Default False.
         """
         self.filename = Path(filename) if filename is not None else None
         self.nodes = []
@@ -2581,6 +2632,7 @@ class Patcher:
         self.canvas_width = canvas_width
         self.canvas_height = canvas_height
         self.font_size = font_size
+        self.nudge_comments = nudge_comments
         self._node_positions: Dict[int, int] = {}
         # Statements above the #N canvas line (#N struct and friends), carried
         # verbatim so a parsed patch writes back what it read.
@@ -4022,25 +4074,81 @@ class Patcher:
             f"#N canvas {self.canvas_x} {self.canvas_y} "
             f"{self.canvas_width} {self.canvas_height} {self.font_size};\n"
         )
-        return f"{preamble}{canvas}{self._subpatch_str().rstrip()}"
+        shifts = self._comment_shifts(self.font_size) if self.nudge_comments else {}
+        return f"{preamble}{canvas}{self._subpatch_str(shifts).rstrip()}"
 
     def __repr__(self) -> str:
         return f"Patcher(nodes={len(self.nodes)}, connections={len(self.connections)})"
 
-    def _subpatch_str(self) -> str:
+    def _subpatch_str(self, shifts: Optional[Dict[int, int]] = None) -> str:
         """Internal: generate string for patch contents.
 
         A statement read from after the ``#X connect`` block goes back there.
         PureData writes canvas properties such as ``#X coords`` below the
         connections, and moving one above them changes the file it wrote.
+        *shifts* maps ``id(comment)`` to the x to write it at.
         """
-        nodes_str = "".join(str(n) for n in self.nodes if not n.after_connections)
+        shifts = shifts or {}
+
+        def render(n: Node) -> str:
+            if isinstance(n, Subpatch):
+                return n._render(shifts)
+            if id(n) in shifts:
+                moved = copy.copy(n)
+                moved.parameters = {**n.parameters, "x_pos": shifts[id(n)]}
+                return str(moved)
+            return str(n)
+
+        nodes_str = "".join(render(n) for n in self.nodes if not n.after_connections)
         connections_str = "".join(
             f"#X connect {src} {outlet} {sink} {inlet};\n"
             for src, outlet, sink, inlet in self._connect_tuples()
         )
-        trailing_str = "".join(str(n) for n in self.nodes if n.after_connections)
+        trailing_str = "".join(render(n) for n in self.nodes if n.after_connections)
         return f"{nodes_str}{connections_str}{trailing_str}"
+
+    def _comment_shifts(self, font_size: int) -> Dict[int, int]:
+        """x positions that clear each comment's left edge of cords.
+
+        A cord counts when, within the comment's height, it passes between
+        ``COMMENT_CLEARANCE`` px left of the comment and one character into
+        it. Such a comment moves right of the cord, repeatedly if the move
+        lands on another. Cords crossing a comment further right are left
+        alone. Recurses into subpatches; *font_size* is the top patch's, which
+        PureData uses for every canvas in the file.
+        """
+        char_w, line_h = _font_metrics(font_size)
+        segs = []
+        for c in self.connections:
+            sx, sy = c.source.position
+            segs.append((
+                _port_x(c.source, c.outlet_index, c.source.num_outlets),
+                sy + c.source.dimensions[1],
+                _port_x(c.sink, c.inlet_index, c.sink.num_inlets),
+                c.sink.position[1],
+            ))
+        shifts: Dict[int, int] = {}
+        for node in self.nodes:
+            if isinstance(node, Subpatch):
+                shifts.update(node.src._comment_shifts(font_size))
+                continue
+            if not isinstance(node, Comment):
+                continue
+            x, top = node.position
+            lines = unescape(node.parameters["content"]).split("\n")
+            n_lines = sum(max(1, math.ceil(len(line) / COMMENT_WRAP)) for line in lines)
+            bottom = top + n_lines * line_h
+            new_x = float(x)
+            for _ in range(len(segs)):
+                bands = [b for s in segs if (b := _x_in_band(s, top, bottom))]
+                hits = [hi for lo, hi in bands
+                        if hi > new_x - COMMENT_CLEARANCE and lo < new_x + char_w]
+                if not hits:
+                    break
+                new_x = max(hits) + COMMENT_CLEARANCE
+            if new_x != x:
+                shifts[id(node)] = math.ceil(new_x)
+        return shifts
 
     def save(
         self,
